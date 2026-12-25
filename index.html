@@ -331,9 +331,12 @@ function play(id) {
   };
 }
 let hush = null, hushAt;                       // stops the sound being tried out
-function quietPreview() { clearTimeout(hushAt); hush?.(); hush = null; }
+function quietPreview() {
+  clearTimeout(hushAt); hush?.(); hush = null;
+  hushAt = setTimeout(() => { if (!run?.mute) ctx?.suspend().catch(() => {}); }, 600);     // rest until the next sound
+}
 function tryOut(id) {
-  quietPreview(); hush = play(id);
+  quietPreview(); clearTimeout(hushAt); hush = play(id);
   hushAt = setTimeout(quietPreview, 10000);
 }
 
@@ -600,10 +603,11 @@ $('foothint').onclick = e => {
 const track = new Audio(), RATE = 44100, MOST = 1.9e9;               // MOST: bytes in one recording
 const hums = {}, pcm = {};
 const pause = ms => new Promise(ok => setTimeout(ok, ms));
+// 20 Hz at -70 dB: nobody hears it. Below about -72 dB Android counts it as silence and may freeze the page.
 function humFor(rate) {                        // one minute; repeats of the same minute take up no extra memory
   if (hums[rate]) return hums[rate];
   const sec = new Int16Array(rate), min = new Int16Array(rate * 60);
-  for (let k = 0; k < rate; k++) sec[k] = Math.round(49 * Math.sin(2 * Math.PI * 25 * k / rate));
+  for (let k = 0; k < rate; k++) sec[k] = Math.round(15 * Math.sin(2 * Math.PI * 20 * k / rate));
   for (let k = 0; k < 60; k++) min.set(sec, k * rate);
   return hums[rate] = new Blob([min]);
 }
@@ -656,18 +660,28 @@ async function playFile(blob, loop) {
 // A worker keeps ticking when the page is in the background, where page timers slow down.
 let run = null, starting = false, ticker, release = null, awake = null;
 try {
-  ticker = new Worker(URL.createObjectURL(new Blob(['let t;onmessage=e=>{clearInterval(t);if(e.data)t=setInterval(()=>postMessage(0),200)}'], {type: 'text/javascript'})));
+  ticker = new Worker(URL.createObjectURL(new Blob(['let t;onmessage=e=>{clearInterval(t);if(e.data)t=setInterval(()=>postMessage(0),e.data)}'], {type: 'text/javascript'})));
   ticker.onmessage = () => tick();
-} catch { let t; ticker = {postMessage(on) { clearInterval(t); if (on) t = setInterval(tick, 200); }}; }
+} catch { let t; ticker = {postMessage(ms) { clearInterval(t); if (ms) t = setInterval(tick, ms); }}; }
 function stayAwake(on) {
-  ticker.postMessage(on ? 1 : 0);
-  if (on) {
-    try { navigator.locks?.request('mytimers' + Math.random(), () => new Promise(r => release = r)).catch(() => {}); } catch {}
-    screenOn();
-  } else { release?.(); release = null; awake?.release().catch(() => {}); awake = null; }
+  if (on) { try { navigator.locks?.request('mytimers' + Math.random(), () => new Promise(r => release = r)).catch(() => {}); } catch {} }
+  else { release?.(); release = null; }
+  saveBattery();
+}
+// Use as little power as possible. The recording rings by itself, so a phone's screen may go dark, and while nobody
+// is looking the page only checks now and then. Without a recording the page has to do it all, so it stays wide awake.
+const PHONE = matchMedia('(pointer: coarse)');
+const needScreen = () => run && run.paused === null && !(PHONE.matches && run.audio);
+function saveBattery() {
+  ticker.postMessage(!run || run.paused !== null ? 0 : !run.audio ? 200 : !document.hidden ? 250 : PHONE.matches ? 5000 : 1000);
+  if (needScreen()) screenOn(); else { awake?.release().catch(() => {}); awake = null; }
 }
 async function screenOn() {
-  try { const w = await navigator.wakeLock?.request('screen'); if (run) awake = w; else w?.release(); } catch {}
+  if (awake && !awake.released) return;
+  try {
+    const w = await navigator.wakeLock?.request('screen');
+    if (needScreen() && (!awake || awake.released)) awake = w; else w?.release();
+  } catch {}
 }
 function countdown(t) {
   t = Math.max(0, Math.ceil(t / 1000));
@@ -733,7 +747,7 @@ async function cue(P) {                       // make the recording from here on
   if (run !== r) return stopTrack();
   if (!ok && r.at) {                           // carry on without the recording
     stopTrack(); if (soundNow() && r.paused === null) r.mute = play(r.steps[r.at.i].sound);
-    return drawRun();
+    saveBattery(); return drawRun();
   }
   if (r.paused !== null) track.pause();
 }
@@ -775,7 +789,7 @@ function drawRun() {
   const t = at(run.t0 + end * 1000);
   $('rings').textContent = paused ? say('已暂停', 'Paused') : say(`这个计时器 ${t} 结束`, `This timer ends ${t}`);
   $('round').textContent = run.times === 1 ? '' : say(`第 ${round} 次${run.times ? `，一共 ${run.times} 次` : ''}`, `Round ${round}${run.times ? ' of ' + run.times : ''}`);
-  $('keep').textContent = run.audio ? say('可以锁屏，但不要关掉这个页面。先别放音乐或视频，不然可能不响。', 'You can lock the screen, but keep this page open. Don\'t play music or videos, or it may not ring.')
+  $('keep').textContent = run.audio ? say('可以锁屏，这样更省电，但不要关掉这个页面。先别放音乐或视频，不然可能不响。', 'You can lock the screen to save battery, but keep this page open. Don\'t play music or videos, or it may not ring.')
     : say('请开着这个页面，也别让屏幕关掉，这样才会响。', 'Keep this page open and the screen on so the sounds can play.');
   $('progress').innerHTML = run.steps.map((s, k) => `<div class="block ${s.kind} ${k < i ? 'past' : k === i ? 'now' : ''}"><div class="body"><span>${inside(s)}</span><strong>${k < i ? say('已完成', 'Done') : k === i ? say('现在', 'Now') : ''}</strong></div></div>`).join('');
   $('pause').textContent = paused ? say('继续', 'Keep going') : say('暂停', 'Pause');
@@ -793,9 +807,10 @@ function tick() {
   const live = run.audio && !run.loading, f = run.file;
   let P = pos();
   // Something such as a phone call stopped the recording during a sound: keep that sound waiting until it can be heard.
-  if (live && soundNow() && track.paused && !track.ended) setPos(P = run.at.from / run.rate);
+  const begun = run.at.from / run.rate;
+  if (live && soundNow() && track.paused && !track.ended && begun - behind(begun) < run.at.end) setPos(P = begun);
   // The recording stood still for a while, such as on a computer asleep: do the next step now instead of skipping it.
-  if (P >= run.at.end + (live && !track.paused ? 0 : 2) && !inTune(P)) {
+  if (P >= run.at.end + (live && !track.ended ? 0 : 2) && !inTune(P)) {
     const got = !live || f.loop ? 0 : track.ended ? f.from + f.secs : P - behind(P);     // how far it came by itself
     return jump(Math.max(run.at.end, got));
   }
@@ -825,14 +840,14 @@ track.onended = () => { if (run) tick(); else if (!starting) stopTrack(); };
 track.onerror = () => {                        // carry on without the recording
   if (!run?.audio || run.loading) return;
   run.audio = false;
-  if (run.at) { if (soundNow() && run.paused === null) run.mute = play(run.steps[run.at.i].sound); drawRun(); }
+  if (run.at) { if (soundNow() && run.paused === null) run.mute = play(run.steps[run.at.i].sound); saveBattery(); drawRun(); }
 };
 
 function hold(on) {                            // pause, or keep going
   if (!run?.at || on === (run.paused !== null)) return;
   if (on) { run.paused = pos(); track.pause(); }
   else { const P = run.paused; run.paused = null; setPos(P); if (run.audio) place(P); else wake(); }
-  drawRun();
+  saveBattery(); drawRun();
 }
 const skip = () => { if (run?.at && soundNow()) jump(run.at.end); };
 // The buttons a phone shows on its lock screen. Pause only stops a sound: earbuds send it too when they are
@@ -857,7 +872,7 @@ $('stop').onclick = () => {
   });
 };
 addEventListener('beforeunload', e => { if (run) e.preventDefault(); });
-document.addEventListener('visibilitychange', () => { if (!document.hidden && run) { if (run.mute) wake(); tick(); screenOn(); } });
+document.addEventListener('visibilitychange', () => { if (!run?.at) return; if (!document.hidden) { if (run.mute) wake(); tick(); } saveBattery(); });
 
 language(); draw();
 }
